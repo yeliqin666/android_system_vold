@@ -34,10 +34,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include <linux/fscrypt.h>
 
 #include <private/android_filesystem_config.h>
 #include <private/android_projectid_config.h>
@@ -281,6 +284,32 @@ static bool init_data_file_encryption_options() {
         s_data_options.use_hw_wrapped_key =
             GetEntryForMountPoint(&fstab_default, DATA_MNT_POINT)->fs_mgr_flags.wrapped_key;
     }
+
+    // Probe actual fscrypt policy version from an existing encrypted directory.
+    // The fstab may declare v2 but the on-disk policy could be v1 (or vice-versa)
+    // after an OS upgrade that changed the default.
+    {
+        struct fscrypt_get_policy_ex_arg ex_arg;
+        memset(&ex_arg, 0, sizeof(ex_arg));
+        ex_arg.policy_size = sizeof(ex_arg.policy);
+
+        for (const char* dir : {"/data/misc", "/data/system"}) {
+            if (!android::vold::pathExists(dir)) continue;
+            android::base::unique_fd fd(open(dir, O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+            if (fd < 0) continue;
+            if (ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY_EX, &ex_arg) == 0) {
+                int detected = (ex_arg.policy.version == FSCRYPT_POLICY_V2) ? 2 : 1;
+                if (detected != s_data_options.version) {
+                    LOG(WARNING) << "fstab says fscrypt version " << s_data_options.version
+                                 << " but " << dir << " has policy version " << detected
+                                 << "; using detected version";
+                    s_data_options.version = detected;
+                }
+                break;
+            }
+        }
+    }
+
     return true;
 }
 
@@ -602,6 +631,7 @@ bool fscrypt_init_user0() {
     LOG(INFO) << "fscrypt_init_user0";
 
     if (IsFbeEnabled()) {
+        if (!prepare_dir("/data/misc/vold", 0700, AID_ROOT, AID_ROOT)) return false;
         if (!prepare_dir(user_key_dir, 0700, AID_ROOT, AID_ROOT)) return false;
         if (!prepare_dir(user_key_dir + "/ce", 0700, AID_ROOT, AID_ROOT)) return false;
         if (!prepare_dir(user_key_dir + "/de", 0700, AID_ROOT, AID_ROOT)) return false;

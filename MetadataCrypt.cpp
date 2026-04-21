@@ -161,10 +161,13 @@ static bool create_crypto_blk_dev(const std::string& dm_name, const std::string&
 
     KeyBuffer module_key;
     if (options.use_hw_wrapped_key) {
+        printf("[vold] calling exportWrappedStorageKey, key_size=%zu\n", key.size());
         if (!exportWrappedStorageKey(key, &module_key)) {
+            printf("[vold] exportWrappedStorageKey FAILED\n");
             LOG(ERROR) << "Failed to get ephemeral wrapped key";
             return false;
         }
+        printf("[vold] exportWrappedStorageKey OK, module_key_size=%zu\n", module_key.size());
     } else {
         module_key = key;
     }
@@ -197,8 +200,11 @@ static bool create_crypto_blk_dev(const std::string& dm_name, const std::string&
             return false;
         }
     } else if (!dm.CreateDevice(dm_name, table, crypto_blkdev, 5s)) {
+        printf("[vold] dm.CreateDevice FAILED for %s\n", dm_name.c_str());
         LOG(ERROR) << "Could not create default-key device " << dm_name;
         return false;
+    } else {
+        printf("[vold] dm.CreateDevice OK for %s\n", dm_name.c_str());
     }
 
     // If there are multiple partitions used for a single mount, F2FS stores
@@ -278,15 +284,14 @@ bool fscrypt_mount_metadata_encrypted(const std::string& blk_device, const std::
         return false;
     }
 
-    unsigned int options_format_version = 1;
-    {
-        EncryptionOptions options;
-        if (!ParseOptions(data_rec->encryption_options, &options)) {
-            LOG(ERROR) << "Unable to parse encryption options for " << DATA_MNT_POINT ": "
-                       << data_rec->encryption_options;
-        }
-        options_format_version = options.version;
-    }
+    // Use AOSP-compatible logic: first_api_level determines the dm-default-key
+    // table format version.  Devices that shipped with API <= 29 (Android 10)
+    // use legacy v1 format; newer devices use v2.
+    // TWRP upstream incorrectly derives this from ParseOptions(encryption_options).version
+    // which returns 2 on any kernel with fscrypt-v2 support, causing a mismatch
+    // for first_api_level<=29 devices (wrappedkey_v0 lost, set_dun wrong).
+    unsigned int options_format_version = (GetFirstApiLevel() <= 29) ? 1 : 2;
+    printf("[vold] first_api_level=%d => options_format_version=%u\n", GetFirstApiLevel(), options_format_version);
 
     CryptoOptions options;
     if (options_format_version == 1) {
@@ -296,7 +301,9 @@ bool fscrypt_mount_metadata_encrypted(const std::string& blk_device, const std::
         }
         options.cipher = legacy_aes_256_xts;
         options.use_legacy_options_format = true;
-        if (is_metadata_wrapped_key_supported())
+        bool hw_wrapped_supported = is_metadata_wrapped_key_supported();
+        printf("[vold] v1 path: is_metadata_wrapped_key_supported=%d\n", (int)hw_wrapped_supported);
+        if (hw_wrapped_supported)
             options.use_hw_wrapped_key = true;
         options.set_dun = android::base::GetBoolProperty("ro.crypto.set_dun", false);
         if (!options.set_dun && data_rec->fs_mgr_flags.checkpoint_blk) {
@@ -317,18 +324,24 @@ bool fscrypt_mount_metadata_encrypted(const std::string& blk_device, const std::
     }
     auto gen = needs_encrypt ? makeGen(options) : neverGen();
     KeyBuffer key;
+    printf("[vold] options: use_hw_wrapped_key=%d use_legacy=%d set_dun=%d\n",
+           (int)options.use_hw_wrapped_key, (int)options.use_legacy_options_format, (int)options.set_dun);
     if (!read_key(default_metadata_key_dir, gen, true, &key)) {
+        printf("[vold] read_key FAILED\n");
         LOG(ERROR) << "read_key failed in mountFstab";
         return false;
     }
+    printf("[vold] read_key OK, key_size=%zu\n", key.size());
 
     std::string crypto_blkdev;
     uint64_t nr_sec;
     if (!create_crypto_blk_dev(kDmNameUserdata, blk_device, key, options, &crypto_blkdev,
                                &nr_sec)) {
+        printf("[vold] create_crypto_blk_dev FAILED\n");
         LOG(ERROR) << "create_crypto_blk_dev failed in mountFstab";
         return false;
     }
+    printf("[vold] create_crypto_blk_dev OK: %s\n", crypto_blkdev.c_str());
 
     // create dm-default-key for zoned device
     std::string crypto_zoned_blkdev;
